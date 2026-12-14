@@ -11,7 +11,7 @@ from pathlib import Path
 
 import duckdb
 
-from .store import RUN_COLUMNS, SNAPSHOT_COLUMNS, _write_parquet
+from .store import DETAIL_COLUMNS, RUN_COLUMNS, SNAPSHOT_COLUMNS, _write_parquet
 
 ALLOWED_STATEMENTS = {"SELECT", "EXPLAIN"}
 # An all-NULL row-free file per dataset, so the views bind before the first run.
@@ -28,7 +28,8 @@ VIEW_COMMENTS = {
     "latest": "最新の取得日に掲載されている部屋。room_key で名寄せし、複数の掲載があれば total_monthly_yen が最安の掲載を代表にする。listing_count は名寄せした掲載の数。最新日に失敗した検索の部屋はここに出ないので、runs も見ること。",
     "room_history": "部屋ごとの掲載履歴。first_seen は初めて見た日、last_seen は最後に見た日。gone_date は、その部屋が載っていた検索が last_seen の後に初めて動いた日で、まだ掲載中なら NULL。検索が失敗した日や止めた検索は数えない。gone は「この検索結果から消えた」という意味で、成約とは限らない (max_pages での打ち切り、条件外への賃料変更、その日の取得失敗でも起きる)。",
     "events": "日次の差分。event_type は new (初めて見た。その検索が最初に動いた日の分は出さない) / gone (検索結果から消えた。成約とは限らない) / price_down / price_up (total_monthly_yen が前回の取得日から変わった)。",
-    "runs": "実行ログ。1行 = 1回の実行の1検索。status は ok / partial (リクエスト上限で途中まで) / failed。件数の急減はここで見る。",
+    "details": "詳細ページから読んだ掲載ごとの情報。1行 = 1掲載 (同じ掲載を何度取っても最新の1行)。詳細は掲載ごとに一度だけ取る。latest にも同じ列が付いている。",
+    "runs": "実行ログ。1行 = 1回の実行の1検索。status は ok / partial (リクエスト上限で途中まで) / failed。件数の急減はここで見る。search_id が _details の行は詳細ページの取得で、message に翌日に回った件数が出る。",
 }
 
 COLUMN_COMMENTS = {
@@ -56,6 +57,27 @@ COLUMN_COMMENTS = {
     "latest": {
         "listing_count": "この部屋を載せている掲載の数",
         "total_monthly_yen": "代表掲載の賃料 + 管理費 (円/月)",
+        "built_ym": "築年月 (詳細ページから。未取得なら NULL)",
+        "structure": "構造 (鉄筋コン / 鉄骨 / 木造 など、SUUMO の表記のまま)",
+        "direction": "向き (主要採光面)",
+        "gas": "都市ガス / プロパンガス。設備欄に書いていなければ NULL",
+        "features": "部屋の特徴・設備の一覧",
+        "conditions": "入居条件 (二人入居可、ペット相談 など)",
+        "move_in": "入居可能時期",
+        "deposit_yen": "敷金 (円)",
+        "key_money_yen": "礼金 (円)",
+        "guarantor_initial_yen": "保証会社の初回保証料 (円)。読めなければ NULL、元の文は guarantor_raw",
+        "guarantor_monthly_yen": "保証会社の毎月の保証料 (円/月)。年額は12で割った値",
+        "other_initial_yen": "ほか初期費用 (清掃・鍵交換など、円)。元の文は other_initial_raw",
+        "other_monthly_yen": "ほか諸費用のうち毎月かかる分 (円/月)。期間が書かれていない金額があると NULL、元の文は other_costs_raw",
+        "insurance_yen": "火災保険 2年分 (円)",
+        "renewal_months": "更新料 (賃料の何か月分)。備考に書いてあるときだけ。NULL は不明で、0 ではない",
+        "cost_complete": "費用の欄をすべて読めたか。false の部屋は実質月額が実際より低く出ている可能性がある",
+        "effective_monthly_yen": "実質月額 (円/月) = 賃料 + 管理費 + 毎月の保証料 + 毎月の諸費用 + (礼金 + ほか初期費用 + 初回保証料 + 火災保険2年 + 更新料) / 24。敷金は戻る前提で入れない。仲介手数料は入れない",
+        "effective_monthly_with_brokerage_yen": "実質月額に仲介手数料 (賃料 1.1 か月分と仮定) の 1/24 を足したもの",
+        "best_effective_monthly_yen": "この部屋の掲載のうち実質月額が最も安いもの。仲介会社によって初期費用が違う",
+        "best_effective_listing_id": "best_effective_monthly_yen の掲載ID",
+        "details_fetched_date": "詳細ページを取った日。NULL はまだ取っていない",
     },
     "room_history": {
         "days_listed": "first_seen から last_seen までの日数 (両端を含む)",
@@ -70,7 +92,11 @@ def _q(s: str) -> str:
 
 
 def _ensure_empty_partition(data_dir: Path) -> None:
-    for kind, columns, name in (("snapshots", SNAPSHOT_COLUMNS, "_empty.parquet"), ("runs", RUN_COLUMNS, "_empty.parquet")):
+    for kind, columns, name in (
+        ("snapshots", SNAPSHOT_COLUMNS, "_empty.parquet"),
+        ("runs", RUN_COLUMNS, "_empty.parquet"),
+        ("details", DETAIL_COLUMNS, "_empty.parquet"),
+    ):
         p = data_dir / kind / EMPTY_PARTITION / name
         if not p.exists():
             _write_parquet(p, columns, [])
@@ -79,6 +105,7 @@ def _ensure_empty_partition(data_dir: Path) -> None:
 def _view_sql(data_dir: Path) -> list[str]:
     snaps = _q((data_dir / "snapshots").as_posix() + "/**/*.parquet")
     runs = _q((data_dir / "runs").as_posix() + "/**/*.parquet")
+    details = _q((data_dir / "details").as_posix() + "/**/*.parquet")
     return [
         f"""CREATE OR REPLACE VIEW snapshots AS
             SELECT * EXCLUDE (dt) FROM read_parquet('{snaps}', hive_partitioning = true, union_by_name = true)""",
@@ -94,18 +121,35 @@ def _view_sql(data_dir: Path) -> list[str]:
                    any_value(layout) AS layout
             FROM snapshots
             GROUP BY snapshot_date, room_key""",
+        f"""CREATE OR REPLACE VIEW details AS
+            SELECT * EXCLUDE (dt) FROM read_parquet('{details}', hive_partitioning = true, union_by_name = true)
+            WHERE listing_id IS NOT NULL
+            QUALIFY row_number() OVER (PARTITION BY listing_id ORDER BY fetched_date DESC, fetched_at DESC NULLS LAST) = 1""",
         """CREATE OR REPLACE VIEW latest AS
             WITH cur AS (
                 SELECT * FROM snapshots
                 WHERE snapshot_date = (SELECT max(snapshot_date) FROM snapshots)
                 QUALIFY row_number() OVER (PARTITION BY listing_id ORDER BY search_id) = 1
-            )
-            SELECT * EXCLUDE (rn) FROM (
-                SELECT *,
+            ),
+            ranked AS (
+                SELECT cur.*,
                        row_number() OVER (PARTITION BY room_key ORDER BY total_monthly_yen NULLS LAST, listing_id) AS rn,
-                       count(*) OVER (PARTITION BY room_key) AS listing_count
-                FROM cur
-            ) WHERE rn = 1""",
+                       count(*) OVER (PARTITION BY room_key) AS listing_count,
+                       min(d.effective_monthly_yen) OVER (PARTITION BY room_key) AS best_effective_monthly_yen,
+                       arg_min(cur.listing_id, d.effective_monthly_yen) OVER (PARTITION BY room_key) AS best_effective_listing_id
+                FROM cur LEFT JOIN details d USING (listing_id)
+            )
+            SELECT r.* EXCLUDE (rn, built_ym),
+                   coalesce(d.built_ym, r.built_ym) AS built_ym,
+                   d.structure, d.direction, d.total_units, d.gas, d.features, d.move_in, d.conditions,
+                   d.deposit_yen, d.key_money_yen,
+                   d.guarantor_raw, d.guarantor_initial_yen, d.guarantor_monthly_yen,
+                   d.other_initial_raw, d.other_initial_yen, d.other_costs_raw, d.other_monthly_yen,
+                   d.insurance_yen, d.renewal_months, d.cost_complete,
+                   d.effective_monthly_yen, d.effective_monthly_with_brokerage_yen,
+                   d.fetched_date AS details_fetched_date
+            FROM ranked r LEFT JOIN details d USING (listing_id)
+            WHERE r.rn = 1""",
         # A room is judged only against the days its own searches ran. Otherwise
         # adding a search would mark everything on it new, and a search that
         # failed or was disabled would mark everything on it gone.
@@ -199,7 +243,7 @@ def _connect(db_path: Path) -> duckdb.DuckDBPyConnection:
     # Only the parquet the views read, nothing else on the pod's disk. The
     # order matters: allowed_directories cannot change once external access
     # is off, and nothing can change once the configuration is locked.
-    dirs = [(data_dir / "snapshots").as_posix() + "/", (data_dir / "runs").as_posix() + "/"]
+    dirs = [(data_dir / kind).as_posix() + "/" for kind in ("snapshots", "runs", "details")]
     con.execute("SET allowed_directories = ?", [dirs])
     con.execute("SET enable_external_access = false")
     con.execute("SET lock_configuration = true")

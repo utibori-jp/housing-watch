@@ -25,7 +25,7 @@ from .sources import suumo
 from .sources.suumo_detail import parse_detail
 
 JST = ZoneInfo("Asia/Tokyo")
-REQUEST_BUDGET = 300
+REQUEST_BUDGET = int(os.environ.get("HOUSING_REQUEST_BUDGET", "300"))
 PARSERS: dict[str, Callable] = {"suumo": suumo.parse_page}
 # Fatal for the whole run: the site is telling us to stop, or we hit our own cap.
 # A page that is not a result list may be a bot check, so it stops the run too.

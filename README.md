@@ -10,11 +10,11 @@ Deployment manifests are in [homelab-services](https://github.com/utibori-jp/hom
 
 ## Fetching politely
 
-- One connection, 3 to 6 seconds between requests, at most 300 requests per run
+- One connection, 3 to 6 seconds between requests, at most 300 requests per run (`HOUSING_REQUEST_BUDGET` changes it)
 - robots.txt is checked before the first request to a host; `sort=` URLs are refused because robots.txt disallows them
 - 429 and 503 back off and retry up to three times; a 403 stops the run
 - a 200 response that is not a result list (a bot check, an error page) stops the run too. It is never worked around
-- Listing pages only. No detail pages.
+- Each listing's detail page is fetched once, after the list pages, cheapest listing of each room first. What the budget does not reach waits for the next run
 
 The data is for personal use and is not republished.
 

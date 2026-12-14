@@ -3,7 +3,7 @@ from datetime import date
 import pytest
 
 from housing_watch.catalog import QueryRejected, describe, init_catalog, run_query
-from housing_watch.store import write_runs, write_snapshot
+from housing_watch.store import write_details, write_runs, write_snapshot
 from test_store import row
 
 D1, D2, D3 = date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 16)
@@ -157,3 +157,32 @@ def test_disabled_search_does_not_produce_gone(tmp_path):
     snap_as(d, D2, "b", r("b1", "B", 90000))  # a was disabled
     db = init_catalog(d)
     assert rows(db, "select event_type from events where room_key = 'A'") == []
+
+
+def detail(listing_id, effective, **kw):
+    return {"fetched_date": D2, "fetched_at": None, "listing_id": listing_id, "structure": "鉄筋コン",
+            "gas": "都市ガス", "built_ym": date(2019, 4, 1), "cost_complete": True,
+            "effective_monthly_yen": effective, "effective_monthly_with_brokerage_yen": effective + 5000, **kw}
+
+
+def test_latest_carries_details_and_the_cheapest_agent(data):
+    # a1 is the cheaper listing per month, but a2's agent asks less up front.
+    write_details(data, D2, "run-1", [detail("a1", 130000), detail("a2", 120000, structure="鉄骨")])
+    db = init_catalog(data)
+    got = rows(db, "select room_key, listing_id, structure, gas, built_ym::varchar, effective_monthly_yen, "
+                   "best_effective_monthly_yen, best_effective_listing_id from latest order by room_key")
+    assert got[0] == ["A", "a1", "鉄筋コン", "都市ガス", "2019-04-01", 130000, 120000, "a2"]
+    assert got[1][2:] == [None, None, None, None, None, None]
+
+
+def test_details_view_keeps_the_latest_fetch(data):
+    write_details(data, D1, "run-1", [detail("a1", 130000)])
+    write_details(data, D2, "run-1", [detail("a1", 125000)])
+    db = init_catalog(data)
+    assert rows(db, "select listing_id, effective_monthly_yen from details") == [["a1", 125000]]
+
+
+def test_catalog_binds_before_any_details(tmp_path):
+    db = init_catalog(tmp_path / "empty")
+    assert rows(db, "select count(*) from details") == [[0]]
+    assert rows(db, "select count(*) from latest") == [[0]]
