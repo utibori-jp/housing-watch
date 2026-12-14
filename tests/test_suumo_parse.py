@@ -73,7 +73,7 @@ def test_room_fields(rows):
     assert (rows[0]["floor"], rows[0]["layout"], rows[0]["area_sqm"]) == (3, "1LDK", 40.1)
     assert rows[1]["floor"] == -1
     assert rows[2]["floor"] == 1
-    assert rows[0]["room_key"] == room_key("テストハイツ A棟", "架空県みどり市ひかり区さくら町1", 3, "1LDK", 40.1)
+    assert rows[0]["room_key"] == room_key("架空県みどり市ひかり区さくら町1", 3, "1LDK", 40.1)
 
 
 def test_stations(rows):
@@ -94,7 +94,7 @@ def test_last_page_has_no_next():
     assert len(p.rows) == 1 and p.rows[0]["rent_yen"] == 70000
 
 
-REAL = sorted((FIX / "real").glob("*.html")) if (FIX / "real").exists() else []
+REAL = sorted(p for p in (FIX / "real").glob("*.html") if not p.name.startswith("athome-")) if (FIX / "real").exists() else []
 
 
 @pytest.mark.skipif(not REAL, reason="no real pages in tests/fixtures/real (not committed)")

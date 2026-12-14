@@ -127,7 +127,7 @@ def _room(tr: Node, building: dict, page_url: str) -> dict:
     return {
         **building,
         "listing_id": _listing_id(href),
-        "room_key": room_key(building["building_name"], building["address"], floor, layout, area),
+        "room_key": room_key(building["address"], floor, layout, area),
         "rent_yen": rent,
         "rent_raw": rent_raw,
         "admin_fee_yen": admin,
