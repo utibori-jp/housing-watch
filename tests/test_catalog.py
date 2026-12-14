@@ -198,3 +198,12 @@ def test_new_columns_bind_before_any_file_has_them(tmp_path):
     _write_parquet(data / "details" / f"dt={D1}" / "run-1.parquet", old, [{"listing_id": "a1", "fetched_date": D1}])
     db = init_catalog(data)
     assert rows(db, "select listing_id, other_one_time_yen from details") == [["a1", None]]
+
+
+def test_latest_lists_every_search_a_room_is_on(data):
+    # Room A also comes up in a second search, under the same listing and another one.
+    write_snapshot(data, D2, "test-b", [dict(r("a1", "A", 105000), snapshot_date=D2, search_id="test-b"),
+                                        dict(r("a3", "A", 109000), snapshot_date=D2, search_id="test-b")])
+    db = init_catalog(data)
+    got = rows(db, "select room_key, search_ids, listing_count from latest order by room_key")
+    assert got == [["A", ["test-a", "test-b"], 3], ["C", ["test-a"], 1]]

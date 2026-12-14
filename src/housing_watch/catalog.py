@@ -56,6 +56,8 @@ COLUMN_COMMENTS = {
     },
     "latest": {
         "listing_count": "この部屋を載せている掲載の数",
+        "search_id": "代表掲載が載っていた検索の1つ (名前順で最初)。エリア別に数えるときは search_ids を使う",
+        "search_ids": "この部屋が載っていた検索すべて。検索の範囲が重なると複数になる。エリア別の集計は list_contains(search_ids, '...') で",
         "total_monthly_yen": "代表掲載の賃料 + 管理費 (円/月)",
         "built_ym": "築年月 (詳細ページから。未取得なら NULL)",
         "structure": "構造 (鉄筋コン / 鉄骨 / 木造 など、SUUMO の表記のまま)",
@@ -127,9 +129,16 @@ def _view_sql(data_dir: Path) -> list[str]:
             WHERE listing_id IS NOT NULL
             QUALIFY row_number() OVER (PARTITION BY listing_id ORDER BY fetched_date DESC, fetched_at DESC NULLS LAST) = 1""",
         """CREATE OR REPLACE VIEW latest AS
-            WITH cur AS (
+            WITH today AS (
                 SELECT * FROM snapshots
                 WHERE snapshot_date = (SELECT max(snapshot_date) FROM snapshots)
+            ),
+            room_searches AS (
+                SELECT room_key, list(DISTINCT search_id ORDER BY search_id) AS search_ids
+                FROM today GROUP BY room_key
+            ),
+            cur AS (
+                SELECT * FROM today
                 QUALIFY row_number() OVER (PARTITION BY listing_id ORDER BY search_id) = 1
             ),
             ranked AS (
@@ -140,7 +149,7 @@ def _view_sql(data_dir: Path) -> list[str]:
                        arg_min(cur.listing_id, d.effective_monthly_yen) OVER (PARTITION BY room_key) AS best_effective_listing_id
                 FROM cur LEFT JOIN details d USING (listing_id)
             )
-            SELECT r.* EXCLUDE (rn, built_ym),
+            SELECT r.* EXCLUDE (rn, built_ym), rs.search_ids,
                    coalesce(d.built_ym, r.built_ym) AS built_ym,
                    d.structure, d.direction, d.total_units, d.gas, d.features, d.move_in, d.conditions,
                    d.deposit_yen, d.key_money_yen,
@@ -149,7 +158,7 @@ def _view_sql(data_dir: Path) -> list[str]:
                    d.insurance_yen, d.renewal_months, d.cost_complete,
                    d.effective_monthly_yen, d.effective_monthly_with_brokerage_yen,
                    d.fetched_date AS details_fetched_date
-            FROM ranked r LEFT JOIN details d USING (listing_id)
+            FROM ranked r LEFT JOIN details d USING (listing_id) JOIN room_searches rs USING (room_key)
             WHERE r.rn = 1""",
         # A room is judged only against the days its own searches ran. Otherwise
         # adding a search would mark everything on it new, and a search that
