@@ -1,0 +1,239 @@
+"""catalog.duckdb: views and comments over the parquet files, no data of its own.
+
+The daily job never opens this file. It only writes parquet, and the views pick
+new files up through their globs, so the MCP server's read-only connection and
+the job never contend for a lock.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import duckdb
+
+from .store import RUN_COLUMNS, SNAPSHOT_COLUMNS, _write_parquet
+
+ALLOWED_STATEMENTS = {"SELECT", "EXPLAIN"}
+# An all-NULL row-free file per dataset, so the views bind before the first run.
+EMPTY_PARTITION = "dt=1970-01-01"
+
+
+class QueryRejected(Exception):
+    pass
+
+
+VIEW_COMMENTS = {
+    "snapshots": "日次スナップショット。1行 = ある日にある検索結果に載っていた1掲載。同じ部屋でも仲介会社ごとに別の listing_id で別の行になる。金額はすべて円の整数、面積は㎡。",
+    "room_daily": "部屋 (room_key) × 日の集計。その日の掲載のうち最安のもの。latest / room_history / events の材料。",
+    "latest": "最新の取得日に掲載されている部屋。room_key で名寄せし、複数の掲載があれば total_monthly_yen が最安の掲載を代表にする。listing_count は名寄せした掲載の数。最新日に失敗した検索の部屋はここに出ないので、runs も見ること。",
+    "room_history": "部屋ごとの掲載履歴。first_seen は初めて見た日、last_seen は最後に見た日。gone_date は last_seen の次の取得日で、まだ掲載中なら NULL。gone は「この検索結果から消えた」という意味で、成約とは限らない (max_pages での打ち切り、条件外への賃料変更、その日の取得失敗でも起きる)。",
+    "events": "日次の差分。event_type は new (初めて見た。最初の取得日の分は出さない) / gone (検索結果から消えた。成約とは限らない) / price_down / price_up (total_monthly_yen が前回の取得日から変わった)。",
+    "runs": "実行ログ。1行 = 1回の実行の1検索。status は ok / partial (リクエスト上限で途中まで) / failed。件数の急減はここで見る。",
+}
+
+COLUMN_COMMENTS = {
+    "snapshots": {
+        "snapshot_date": "取得日 (JST)",
+        "listing_id": "掲載ID。URL 中の ID。同じ部屋でも仲介会社ごとに別",
+        "room_key": "同じ部屋の名寄せキー。建物名・住所・階・間取り・面積を正規化してハッシュ化したもの",
+        "building_key": "建物名と住所のハッシュ",
+        "rent_yen": "賃料 (円/月)。NULL はパース失敗で、元の文字列は rent_raw",
+        "admin_fee_yen": "管理費・共益費 (円/月)。「-」は 0",
+        "total_monthly_yen": "賃料 + 管理費 (円/月)",
+        "deposit_months": "敷金 (賃料の何か月分)。「-」は 0。元の文字列は deposit_raw",
+        "key_money_months": "礼金 (賃料の何か月分)。「-」は 0。元の文字列は key_money_raw",
+        "area_sqm": "専有面積 (㎡)",
+        "floor": "所在階。地下は負数、メゾネットは下の階",
+        "floors_total": "建物の地上階数",
+        "built_ym": "築年月。一覧ページには出ないので現状は常に NULL",
+        "building_age_years": "築年数。新築は 0",
+        "stations": "駅アクセス (最大3件)。walk_min はバス・車の場合 NULL",
+        "nearest_walk_min": "徒歩で行ける駅のうち最短の徒歩分",
+        "url": "掲載ページの URL",
+        "page_no": "検索結果の何ページ目に載っていたか",
+        "rank_in_page": "ページ内の順位 (1始まり)",
+    },
+    "latest": {
+        "listing_count": "この部屋を載せている掲載の数",
+        "total_monthly_yen": "代表掲載の賃料 + 管理費 (円/月)",
+    },
+    "room_history": {
+        "days_listed": "first_seen から last_seen までの日数 (両端を含む)",
+        "price_history": "取得日ごとの最安 total_monthly_yen の推移",
+    },
+}
+
+
+def _q(s: str) -> str:
+    return s.replace("'", "''")
+
+
+def _ensure_empty_partition(data_dir: Path) -> None:
+    for kind, columns, name in (("snapshots", SNAPSHOT_COLUMNS, "_empty.parquet"), ("runs", RUN_COLUMNS, "_empty.parquet")):
+        p = data_dir / kind / EMPTY_PARTITION / name
+        if not p.exists():
+            _write_parquet(p, columns, [])
+
+
+def _view_sql(data_dir: Path) -> list[str]:
+    snaps = _q((data_dir / "snapshots").as_posix() + "/**/*.parquet")
+    runs = _q((data_dir / "runs").as_posix() + "/**/*.parquet")
+    return [
+        f"""CREATE OR REPLACE VIEW snapshots AS
+            SELECT * EXCLUDE (dt) FROM read_parquet('{snaps}', hive_partitioning = true, union_by_name = true)""",
+        f"""CREATE OR REPLACE VIEW runs AS
+            SELECT * EXCLUDE (dt) FROM read_parquet('{runs}', hive_partitioning = true, union_by_name = true)""",
+        """CREATE OR REPLACE VIEW room_daily AS
+            SELECT snapshot_date, room_key,
+                   arg_min(listing_id, total_monthly_yen) AS listing_id,
+                   min(total_monthly_yen) AS total_monthly_yen,
+                   arg_min(rent_yen, total_monthly_yen) AS rent_yen,
+                   arg_min(url, total_monthly_yen) AS url,
+                   any_value(building_name) AS building_name,
+                   any_value(layout) AS layout
+            FROM snapshots
+            GROUP BY snapshot_date, room_key""",
+        """CREATE OR REPLACE VIEW latest AS
+            WITH cur AS (
+                SELECT * FROM snapshots
+                WHERE snapshot_date = (SELECT max(snapshot_date) FROM snapshots)
+                QUALIFY row_number() OVER (PARTITION BY listing_id ORDER BY search_id) = 1
+            )
+            SELECT * EXCLUDE (rn) FROM (
+                SELECT *,
+                       row_number() OVER (PARTITION BY room_key ORDER BY total_monthly_yen NULLS LAST, listing_id) AS rn,
+                       count(*) OVER (PARTITION BY room_key) AS listing_count
+                FROM cur
+            ) WHERE rn = 1""",
+        """CREATE OR REPLACE VIEW room_history AS
+            WITH days AS (SELECT DISTINCT snapshot_date AS d FROM snapshots),
+            h AS (
+                SELECT room_key,
+                       any_value(building_name) AS building_name,
+                       any_value(layout) AS layout,
+                       min(snapshot_date) AS first_seen,
+                       max(snapshot_date) AS last_seen,
+                       list(struct_pack(snapshot_date, total_monthly_yen) ORDER BY snapshot_date) AS price_history,
+                       arg_max(url, snapshot_date) AS url
+                FROM room_daily GROUP BY room_key
+            )
+            SELECT h.room_key, h.building_name, h.layout, h.first_seen, h.last_seen,
+                   (SELECT min(d) FROM days WHERE d > h.last_seen) AS gone_date,
+                   (h.last_seen - h.first_seen) + 1 AS days_listed,
+                   h.price_history, h.url
+            FROM h""",
+        """CREATE OR REPLACE VIEW events AS
+            WITH first_day AS (SELECT min(snapshot_date) AS d FROM snapshots),
+            changes AS (
+                SELECT snapshot_date, room_key, url,
+                       lag(total_monthly_yen) OVER w AS old_total,
+                       total_monthly_yen AS new_total,
+                       lag(rent_yen) OVER w AS old_rent,
+                       rent_yen AS new_rent,
+                       lag(snapshot_date) OVER w AS prev_date
+                FROM room_daily
+                WINDOW w AS (PARTITION BY room_key ORDER BY snapshot_date)
+            )
+            SELECT first_seen AS event_date, 'new' AS event_type, room_key, building_name, layout,
+                   NULL::INTEGER AS old_total_monthly_yen,
+                   (price_history[1]).total_monthly_yen AS new_total_monthly_yen, url
+            FROM room_history WHERE first_seen > (SELECT d FROM first_day)
+            UNION ALL
+            SELECT gone_date, 'gone', room_key, building_name, layout,
+                   price_history[-1].total_monthly_yen, NULL::INTEGER, url
+            FROM room_history WHERE gone_date IS NOT NULL
+            UNION ALL
+            SELECT c.snapshot_date,
+                   CASE WHEN c.new_total < c.old_total THEN 'price_down' ELSE 'price_up' END,
+                   c.room_key, h.building_name, h.layout, c.old_total, c.new_total, c.url
+            FROM changes c JOIN room_history h USING (room_key)
+            WHERE c.prev_date IS NOT NULL AND c.new_total IS DISTINCT FROM c.old_total
+              AND c.old_total IS NOT NULL AND c.new_total IS NOT NULL""",
+    ]
+
+
+def init_catalog(data_dir: Path) -> Path:
+    """(Re)create catalog.duckdb next to the parquet it describes."""
+    data_dir = Path(data_dir).resolve()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_empty_partition(data_dir)
+    db = data_dir / "catalog.duckdb"
+    tmp = db.with_name(db.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    con = duckdb.connect(str(tmp))
+    try:
+        for sql in _view_sql(data_dir):
+            con.execute(sql)
+        for view, text in VIEW_COMMENTS.items():
+            con.execute(f"COMMENT ON VIEW {view} IS '{_q(text)}'")
+        for view, cols in COLUMN_COMMENTS.items():
+            for col, text in cols.items():
+                con.execute(f"COMMENT ON COLUMN {view}.{col} IS '{_q(text)}'")
+        con.execute("CHECKPOINT")
+    finally:
+        con.close()
+    db.unlink(missing_ok=True)
+    tmp.replace(db)
+    return db
+
+
+def _connect(db_path: Path) -> duckdb.DuckDBPyConnection:
+    data_dir = Path(db_path).resolve().parent
+    con = duckdb.connect(str(db_path), read_only=True)
+    # Only the parquet the views read, nothing else on the pod's disk. The
+    # order matters: allowed_directories cannot change once external access
+    # is off, and nothing can change once the configuration is locked.
+    dirs = [(data_dir / "snapshots").as_posix() + "/", (data_dir / "runs").as_posix() + "/"]
+    con.execute("SET allowed_directories = ?", [dirs])
+    con.execute("SET enable_external_access = false")
+    con.execute("SET lock_configuration = true")
+    return con
+
+
+def run_query(db_path: Path, sql: str, max_rows: int = 500) -> dict:
+    con = _connect(db_path)
+    try:
+        try:
+            statements = con.extract_statements(sql)
+        except duckdb.Error as e:
+            raise QueryRejected(str(e)) from e
+        if len(statements) != 1:
+            raise QueryRejected("send exactly one statement")
+        kind = statements[0].type.name
+        if kind not in ALLOWED_STATEMENTS:
+            raise QueryRejected(f"only SELECT is allowed, got {kind}")
+        try:
+            cur = con.execute(sql)
+            columns = [d[0] for d in cur.description]
+            rows = cur.fetchmany(max_rows + 1)
+        except duckdb.Error as e:
+            raise QueryRejected(str(e)) from e
+    finally:
+        con.close()
+    return {
+        "columns": columns,
+        "rows": [list(r) for r in rows[:max_rows]],
+        "truncated": len(rows) > max_rows,
+    }
+
+
+def describe(db_path: Path) -> str:
+    con = _connect(db_path)
+    try:
+        views = con.execute(
+            "SELECT view_name, comment FROM duckdb_views() WHERE NOT internal ORDER BY view_name"
+        ).fetchall()
+        cols = con.execute(
+            "SELECT table_name, column_name, data_type, comment FROM duckdb_columns() "
+            "WHERE NOT internal ORDER BY table_name, column_index"
+        ).fetchall()
+    finally:
+        con.close()
+    out = []
+    for name, comment in views:
+        out.append(f"## {name}\n{comment or ''}")
+        for t, c, typ, cc in cols:
+            if t == name:
+                out.append(f"- {c} {typ}" + (f": {cc}" if cc else ""))
+        out.append("")
+    return "\n".join(out)

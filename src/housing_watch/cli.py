@@ -17,6 +17,7 @@ import httpx
 import yaml
 
 from . import store
+from .catalog import init_catalog
 from .config import ConfigError, Search, load_searches, parse_searches
 from .fetch import BudgetExceeded, Fetcher, Forbidden, RobotsDisallowed, iter_pages
 from .quality import QualityError, check_quality
@@ -169,6 +170,13 @@ def _parser() -> argparse.ArgumentParser:
     rp.add_argument("--from", dest="start", type=date.fromisoformat, required=True)
     rp.add_argument("--to", dest="end", type=date.fromisoformat, required=True)
     rp.add_argument("--data-dir", type=Path, default=Path(env_data))
+
+    ic = sub.add_parser("init-catalog", help="(re)create catalog.duckdb; views only, safe to rerun")
+    ic.add_argument("--data-dir", type=Path, default=Path(env_data))
+
+    sm = sub.add_parser("serve-mcp", help="run the MCP server over streamable HTTP at /mcp")
+    sm.add_argument("--data-dir", type=Path, default=Path(env_data))
+    sm.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
     return p
 
 
@@ -190,6 +198,14 @@ def main(argv: list[str] | None = None) -> int:
         return scrape(searches, args.data_dir, args.date or now_jst().date(), fetcher)
     if args.cmd == "reparse":
         return reparse(args.data_dir, args.start, args.end)
+    if args.cmd == "init-catalog":
+        print(init_catalog(args.data_dir))
+        return 0
+    if args.cmd == "serve-mcp":
+        from .mcp_server import serve
+
+        serve(args.data_dir, args.port)
+        return 0
     return 2
 
 

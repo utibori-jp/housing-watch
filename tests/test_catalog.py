@@ -1,0 +1,124 @@
+from datetime import date
+
+import pytest
+
+from housing_watch.catalog import QueryRejected, describe, init_catalog, run_query
+from housing_watch.store import write_runs, write_snapshot
+from test_store import row
+
+D1, D2, D3 = date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 16)
+
+
+def snap(data, dt, *rows):
+    write_snapshot(data, dt, "test-a", [dict(r, snapshot_date=dt) for r in rows])
+
+
+def r(listing_id, room, total, **kw):
+    return row(listing_id, room_key=room, total_monthly_yen=total, rent_yen=total - 5000, **kw)
+
+
+@pytest.fixture
+def data(tmp_path):
+    d = tmp_path / "data"
+    # day 1: rooms A (two agents) and B
+    snap(d, D1, r("a1", "A", 110000), r("a2", "A", 108000), r("b1", "B", 90000))
+    # day 2: A gets cheaper, B is gone, C appears
+    snap(d, D2, r("a1", "A", 105000), r("a2", "A", 108000), r("c1", "C", 70000))
+    return d
+
+
+def rows(db, sql):
+    return run_query(db, sql)["rows"]
+
+
+def test_init_catalog_creates_file(data):
+    db = init_catalog(data)
+    assert db == data / "catalog.duckdb" and db.exists()
+
+
+def test_snapshots_view(data):
+    db = init_catalog(data)
+    assert rows(db, "select count(*) from snapshots") == [[6]]
+
+
+def test_new_file_visible_without_reinit(data):
+    db = init_catalog(data)
+    snap(data, D3, r("c1", "C", 70000))
+    assert rows(db, "select max(snapshot_date)::varchar from snapshots") == [["2026-12-16"]]
+
+
+def test_latest_dedupes_room_to_cheapest(data):
+    db = init_catalog(data)
+    got = rows(db, "select room_key, listing_id, total_monthly_yen, listing_count from latest order by room_key")
+    assert got == [["A", "a1", 105000, 2], ["C", "c1", 70000, 1]]
+
+
+def test_room_history(data):
+    db = init_catalog(data)
+    got = rows(db, "select room_key, first_seen::varchar, last_seen::varchar, gone_date::varchar, days_listed "
+                   "from room_history order by room_key")
+    assert got == [
+        ["A", "2026-12-14", "2026-12-15", None, 2],
+        ["B", "2026-12-14", "2026-12-14", "2026-12-15", 1],
+        ["C", "2026-12-15", "2026-12-15", None, 1],
+    ]
+
+
+def test_events(data):
+    db = init_catalog(data)
+    got = rows(db, "select event_date::varchar, event_type, room_key, old_total_monthly_yen, new_total_monthly_yen "
+                   "from events order by event_type, room_key")
+    assert got == [
+        ["2026-12-15", "gone", "B", 90000, None],
+        ["2026-12-15", "new", "C", None, 70000],
+        ["2026-12-15", "price_down", "A", 108000, 105000],
+    ]
+
+
+def test_empty_data_dir_still_queryable(tmp_path):
+    db = init_catalog(tmp_path / "empty")
+    assert rows(db, "select count(*) from latest") == [[0]]
+    assert rows(db, "select count(*) from runs") == [[0]]
+
+
+def test_runs_view(data):
+    write_runs(data, D1, [{"run_id": "x", "search_id": "test-a", "status": "ok", "pages_fetched": 1,
+                           "rows_parsed": 3, "http_errors": 0}])
+    db = init_catalog(data)
+    assert rows(db, "select status from runs where run_id = 'x'") == [["ok"]]
+
+
+def test_comments_present(data):
+    db = init_catalog(data)
+    text = describe(db)
+    assert "latest" in text and "events" in text
+    assert "成約とは限らない" in text
+    assert "total_monthly_yen" in text
+
+
+@pytest.mark.parametrize("sql", [
+    "create table x (a int)",
+    "insert into x values (1)",
+    "copy (select 1) to 'x.csv'",
+    "attach 'other.duckdb'",
+    "select 1; drop view latest",
+])
+def test_query_rejects_writes(data, sql):
+    db = init_catalog(data)
+    with pytest.raises(QueryRejected):
+        run_query(db, sql)
+
+
+def test_query_cannot_read_outside_data(data, tmp_path):
+    secret = tmp_path / "secret.csv"
+    secret.write_text("a\n1\n")
+    db = init_catalog(data)
+    with pytest.raises(QueryRejected):
+        run_query(db, f"select * from read_csv('{secret.as_posix()}')")
+
+
+def test_query_truncates(data):
+    db = init_catalog(data)
+    out = run_query(db, "select * from range(1000)", max_rows=10)
+    assert len(out["rows"]) == 10 and out["truncated"] is True
+    assert out["columns"] == ["range"]

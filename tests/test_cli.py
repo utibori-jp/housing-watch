@@ -125,3 +125,9 @@ def test_reparse_rebuilds_from_raw(env):
     snap.unlink()
     assert cli.main(["reparse", "--from", DT, "--to", DT, "--data-dir", str(env["data"])]) == 0
     assert q(f"select count(*) from '{snap.as_posix()}'") == [(4,)]
+
+
+def test_init_catalog_command(tmp_path):
+    assert cli.main(["init-catalog", "--data-dir", str(tmp_path / "d")]) == 0
+    assert (tmp_path / "d" / "catalog.duckdb").exists()
+
