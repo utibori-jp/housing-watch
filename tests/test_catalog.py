@@ -176,8 +176,8 @@ def test_latest_carries_details_and_the_cheapest_agent(data):
 
 
 def test_details_view_keeps_the_latest_fetch(data):
-    write_details(data, D1, "run-1", [detail("a1", 130000)])
-    write_details(data, D2, "run-1", [detail("a1", 125000)])
+    write_details(data, D1, "run-1", [detail("a1", 130000, fetched_date=D1)])
+    write_details(data, D2, "run-1", [detail("a1", 125000, fetched_date=D2)])
     db = init_catalog(data)
     assert rows(db, "select listing_id, effective_monthly_yen from details") == [["a1", 125000]]
 
