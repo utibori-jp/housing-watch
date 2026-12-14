@@ -25,6 +25,8 @@ def default_handler(req: httpx.Request) -> httpx.Response:
         return httpx.Response(500)
     if req.url.params.get("page") == "2":
         return httpx.Response(200, text=page("suumo_list_last.html"))
+    if req.url.path.startswith("/chintai/"):
+        return httpx.Response(200, text=page("suumo_detail.html"))
     return httpx.Response(200, text=page("suumo_list.html"))
 
 
@@ -79,7 +81,7 @@ def test_one_search_fails_other_continues(env):
     assert (env["data"] / "snapshots" / f"dt={DT}" / "test-a.parquet").exists()
     assert not (env["data"] / "snapshots" / f"dt={DT}" / "test-b.parquet").exists()
     runs = env["data"] / "runs" / f"dt={DT}" / "run.parquet"
-    assert dict(q(f"select search_id, status from '{runs.as_posix()}'")) == {"test-a": "ok", "test-b": "failed"}
+    assert dict(q(f"select search_id, status from '{runs.as_posix()}'")) == {"test-a": "ok", "test-b": "failed", "_details": "ok"}
 
 
 def test_forbidden_stops_run(env):
@@ -117,6 +119,64 @@ def test_budget_marks_partial(env, monkeypatch):
     assert q(f"select status, pages_fetched from '{runs.as_posix()}'") == [("partial", 1)]
     p = env["data"] / "snapshots" / f"dt={DT}" / "test-a.parquet"
     assert q(f"select count(*) from '{p.as_posix()}'") == [(3,)]
+
+
+def details(env):
+    glob = (env["data"] / "details" / "**" / "*.parquet").as_posix()
+    return sorted(r[0] for r in q(f"select listing_id from read_parquet('{glob}')"))
+
+
+def detail_run(env):
+    runs = env["data"] / "runs" / f"dt={DT}" / "run.parquet"
+    return q(f"select status, pages_fetched, rows_parsed, message from '{runs.as_posix()}' where search_id = '_details'")
+
+
+ALL4 = ["bc_100000000003", "jnc_000000000001", "jnc_000000000002", "jnc_000000000009"]
+
+
+def test_scrape_fetches_details(env):
+    env["set"](("test-a", URL_A))
+    assert env["run"]() == 0
+    assert details(env) == ALL4
+    assert detail_run(env)[0][:3] == ("ok", 4, 4)
+    assert (env["data"] / "raw" / f"dt={DT}" / "_details" / "jnc_000000000001.html.gz").exists()
+
+
+def test_details_are_fetched_once(env):
+    env["set"](("test-a", URL_A))
+    env["run"]()
+    seen = []
+    base = env["handler"]["fn"]
+    env["handler"]["fn"] = lambda r: (seen.append(r.url.path), base(r))[1]
+    assert env["run"]() == 0
+    assert not [p for p in seen if p.startswith("/chintai/")]
+    assert details(env) == ALL4
+
+
+def test_detail_budget_leaves_the_rest_for_tomorrow(env, monkeypatch):
+    env["set"](("test-a", URL_A))
+    monkeypatch.setattr(cli, "REQUEST_BUDGET", 5)  # robots.txt + 2 list pages + 2 details
+    assert env["run"]() == 0
+    assert len(details(env)) == 2
+    status, fetched, parsed, message = detail_run(env)[0]
+    assert (status, fetched, parsed) == ("ok", 2, 2) and "2 left" in message
+
+
+def test_missing_detail_page_is_skipped(env):
+    env["set"](("test-a", URL_A))
+    base = env["handler"]["fn"]
+    env["handler"]["fn"] = lambda r: httpx.Response(404) if "jnc_000000000002" in r.url.path else base(r)
+    assert env["run"]() == 0
+    assert "jnc_000000000002" not in details(env) and len(details(env)) == 3
+
+
+def test_reparse_rebuilds_details(env):
+    env["set"](("test-a", URL_A))
+    env["run"]()
+    for f in (env["data"] / "details" / f"dt={DT}").glob("*.parquet"):
+        f.unlink()
+    assert cli.main(["reparse", "--from", DT, "--to", DT, "--data-dir", str(env["data"])]) == 0
+    assert details(env) == ALL4
 
 
 def test_dry_run_prints_json_and_writes_nothing(env, capsys):

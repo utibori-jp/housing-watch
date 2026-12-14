@@ -22,6 +22,7 @@ from .config import ConfigError, Search, load_searches, parse_searches
 from .fetch import BudgetExceeded, Fetcher, Forbidden, RobotsDisallowed, UnexpectedPage, iter_pages
 from .quality import QualityError, check_quality
 from .sources import suumo
+from .sources.suumo_detail import parse_detail
 
 JST = ZoneInfo("Asia/Tokyo")
 REQUEST_BUDGET = 300
@@ -65,9 +66,56 @@ def _finish(data_dir: Path, dt: date, search_id: str, rows: list[dict], pages: i
     store.write_snapshot(data_dir, dt, search_id, rows)
 
 
+def _detail_queue(rows: list[dict], known: set[str]) -> list[dict]:
+    """Listings without details yet: the cheapest listing of each room first, so
+    that a run cut short by the budget still covers as many rooms as it can."""
+    by_room: dict[str, list[dict]] = {}
+    for r in sorted(rows, key=lambda r: (r.get("total_monthly_yen") is None, r.get("total_monthly_yen") or 0)):
+        if r.get("listing_id") and r.get("url") and r["listing_id"] not in known:
+            by_room.setdefault(r.get("room_key") or r["listing_id"], []).append(r)
+    ordered = [v[0] for v in by_room.values()] + [x for v in by_room.values() for x in v[1:]]
+    seen: set[str] = set()
+    return [r for r in ordered if not (r["listing_id"] in seen or seen.add(r["listing_id"]))]
+
+
+def fetch_details(rows: list[dict], data_dir: Path, dt: date, fetcher: Fetcher, run_id: str) -> tuple[dict, str | None]:
+    """Fetch each listing's detail page once, ever. Returns the runs row and,
+    if the site told us to stop, why."""
+    started = now_jst()
+    queue = _detail_queue(rows, store.known_detail_ids(data_dir))
+    out: list[dict] = []
+    fetched = 0
+    errors_before = fetcher.http_errors
+    status, message, stop = "ok", None, None
+    for i, r in enumerate(queue):
+        try:
+            fetcher.check_robots(r["url"])
+            html = fetcher.get(r["url"])
+            fetched += 1
+            d = parse_detail(html, r["url"])
+        except BudgetExceeded:
+            message = f"{len(queue) - i} left for the next run"
+            break
+        except STOP as e:
+            stop = f"{type(e).__name__}: {e}"
+            status, message = "failed", stop
+            break
+        except httpx.HTTPError:
+            continue  # usually a 404: the listing came down since the list page was read
+        store.write_detail_raw(data_dir, dt, r["listing_id"], html)
+        d.update(fetched_date=dt, fetched_at=now_jst())
+        out.append(d)
+    if out:
+        store.write_details(data_dir, dt, f"run-{run_id[:12]}", out)
+    row = _run_row(run_id, started, store.DETAILS_RAW, fetched, len(out),
+                   fetcher.http_errors - errors_before, status, message)
+    return row, stop
+
+
 def scrape(searches: list[Search], data_dir: Path, dt: date, fetcher: Fetcher) -> int:
     run_id = uuid.uuid4().hex
     runs: list[dict] = []
+    all_rows: list[dict] = []
     stopped: str | None = None
     for s in searches:
         started = now_jst()
@@ -100,12 +148,16 @@ def scrape(searches: list[Search], data_dir: Path, dt: date, fetcher: Fetcher) -
         if status != "failed":
             try:
                 _finish(data_dir, dt, s.id, rows, len(pages))
+                all_rows.extend(rows)
             except QualityError as e:
                 status, message = "failed", f"QualityError: {e}"
         runs.append(_run_row(run_id, started, s.id, len(pages), len(store.dedupe_listings(rows)),
                              fetcher.http_errors - errors_before, status, message))
     if not searches:
         runs.append(_run_row(run_id, now_jst(), None, 0, 0, 0, "ok", "no enabled searches"))
+    elif all_rows and not stopped:
+        row, stopped = fetch_details(all_rows, data_dir, dt, fetcher, run_id)
+        runs.append(row)
     store.write_runs(data_dir, dt, runs)
     store.prune_raw(data_dir, dt)
     return 0 if all(r["status"] == "ok" for r in runs) else 1
@@ -124,13 +176,34 @@ def dry_run(searches_path: Path, search_id: str, fetcher: Fetcher) -> int:
     return 0
 
 
+def _reparse_details(data_dir: Path, dt: date, raw: Path) -> int:
+    if not raw.exists():
+        return 0
+    rows, failed = [], 0
+    for f in sorted(raw.glob("*.html.gz")):
+        listing_id = f.name.removesuffix(".html.gz")
+        try:
+            d = parse_detail(gzip.decompress(f.read_bytes()).decode("utf-8"), f"https://suumo.jp/chintai/{listing_id}/")
+        except UnexpectedPage as e:
+            print(f"{dt} {f.name}: {e}", file=sys.stderr)
+            failed = 1
+            continue
+        d.update(fetched_date=dt, fetched_at=datetime.fromtimestamp(f.stat().st_mtime, JST).replace(tzinfo=None))
+        rows.append(d)
+    store.clear_details(data_dir, dt)
+    if rows:
+        store.write_details(data_dir, dt, "reparse", rows)
+    return failed
+
+
 def reparse(data_dir: Path, start: date, end: date) -> int:
     """Rebuild snapshots from the raw pages kept on disk. Fetches nothing."""
     failed = 0
     dt = start
     while dt <= end:
         day = data_dir / "raw" / f"dt={dt.isoformat()}"
-        for search_dir in sorted(p for p in day.glob("*") if p.is_dir()) if day.exists() else []:
+        failed += _reparse_details(data_dir, dt, day / store.DETAILS_RAW)
+        for search_dir in sorted(p for p in day.glob("*") if p.is_dir() and p.name != store.DETAILS_RAW) if day.exists() else []:
             meta_path = search_dir / "meta.json"
             if not meta_path.exists():
                 print(f"skip {search_dir}: no meta.json", file=sys.stderr)

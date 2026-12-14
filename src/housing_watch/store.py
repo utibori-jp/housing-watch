@@ -65,6 +65,45 @@ RUN_COLUMNS: list[tuple[str, str]] = [
 ]
 
 
+DETAIL_COLUMNS: list[tuple[str, str]] = [
+    ("fetched_date", "DATE"),
+    ("fetched_at", "TIMESTAMP"),
+    ("listing_id", "VARCHAR"),
+    ("url", "VARCHAR"),
+    ("structure", "VARCHAR"),
+    ("direction", "VARCHAR"),
+    ("built_ym", "DATE"),
+    ("floor", "INTEGER"),
+    ("floors_total", "INTEGER"),
+    ("total_units", "INTEGER"),
+    ("move_in", "VARCHAR"),
+    ("conditions", "VARCHAR"),
+    ("info_updated", "DATE"),
+    ("features", "VARCHAR[]"),
+    ("gas", "VARCHAR"),
+    ("rent_yen", "INTEGER"),
+    ("admin_fee_yen", "INTEGER"),
+    ("deposit_yen", "INTEGER"),
+    ("key_money_yen", "INTEGER"),
+    ("guarantor_raw", "VARCHAR"),
+    ("guarantor_initial_yen", "INTEGER"),
+    ("guarantor_monthly_yen", "INTEGER"),
+    ("other_initial_raw", "VARCHAR"),
+    ("other_initial_yen", "INTEGER"),
+    ("other_costs_raw", "VARCHAR"),
+    ("other_monthly_yen", "INTEGER"),
+    ("insurance_raw", "VARCHAR"),
+    ("insurance_yen", "INTEGER"),
+    ("renewal_months", "DOUBLE"),
+    ("notes_raw", "VARCHAR"),
+    ("cost_complete", "BOOLEAN"),
+    ("effective_monthly_yen", "INTEGER"),
+    ("effective_monthly_with_brokerage_yen", "INTEGER"),
+]
+
+DETAILS_RAW = "_details"  # not a valid search id, so it cannot clash with one
+
+
 def _ddl(columns: list[tuple[str, str]]) -> str:
     return "CREATE TABLE t (" + ", ".join(f'"{c}" {t}' for c, t in columns) + ")"
 
@@ -100,6 +139,39 @@ def write_snapshot(data_dir: Path, dt: date, search_id: str, rows: list[dict]) -
 
 def write_runs(data_dir: Path, dt: date, runs: list[dict]) -> Path:
     return _write_parquet(_partition(data_dir, "runs", dt) / "run.parquet", RUN_COLUMNS, runs)
+
+
+def write_details(data_dir: Path, dt: date, name: str, rows: list[dict]) -> Path:
+    return _write_parquet(_partition(data_dir, "details", dt) / f"{name}.parquet", DETAIL_COLUMNS, rows)
+
+
+def clear_details(data_dir: Path, dt: date) -> None:
+    for f in _partition(data_dir, "details", dt).glob("*.parquet"):
+        f.unlink()
+
+
+def known_detail_ids(data_dir: Path) -> set[str]:
+    root = data_dir / "details"
+    if not any(root.glob("dt=*/*.parquet")):
+        return set()
+    glob = (root / "**" / "*.parquet").as_posix().replace("'", "''")
+    con = duckdb.connect()
+    try:
+        rows = con.execute(
+            f"SELECT DISTINCT listing_id FROM read_parquet('{glob}', union_by_name = true) WHERE listing_id IS NOT NULL"
+        ).fetchall()
+    finally:
+        con.close()
+    return {r[0] for r in rows}
+
+
+def write_detail_raw(data_dir: Path, dt: date, listing_id: str, html: str) -> Path:
+    path = _partition(data_dir, "raw", dt) / DETAILS_RAW / f"{listing_id}.html.gz"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(gzip.compress(html.encode("utf-8")))
+    os.replace(tmp, path)
+    return path
 
 
 def raw_dir(data_dir: Path, dt: date, search_id: str) -> Path:
