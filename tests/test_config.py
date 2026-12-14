@@ -64,3 +64,22 @@ def test_validate_url_rejects_non_list_path():
 def test_validate_url_rejects_unknown_source():
     with pytest.raises(ValueError):
         validate_url("athome", GOOD_URL)
+
+
+@pytest.mark.parametrize("url", [
+    "https://suumo.jp/chintai/kanagawa/sc_yokohamashihodogaya/",
+    "https://suumo.jp/chintai/kanagawa/sc_yokohamashihodogaya/?page=2",
+    "https://suumo.jp/chintai/tokyo/ek_12345/",
+])
+def test_validate_url_accepts_area_list_pages(url):
+    validate_url("suumo", url)
+
+
+@pytest.mark.parametrize("url", [
+    "https://suumo.jp/chintai/jnc_000108912104/",
+    "https://suumo.jp/chintai/kanagawa/",
+    "https://suumo.jp/chintai/kanagawa/city/",
+])
+def test_validate_url_rejects_detail_and_index_pages(url):
+    with pytest.raises(ValueError):
+        validate_url("suumo", url)

@@ -11,9 +11,12 @@ import yaml
 
 ID_PATTERN = re.compile(r"^[a-z0-9-]+$")
 
-# Per source: the hosts and path prefix a search result URL has to sit under.
+# Per source: the hosts and the paths a search result page can have. SUUMO
+# has two: the search form's /jj/chintai/ichiran/..., and area pages such as
+# /chintai/kanagawa/sc_yokohamashihodogaya/ (a two-letter kind, an underscore,
+# a code). Detail pages (/chintai/jnc_.../) and index pages are neither.
 ALLOWED = {
-    "suumo": ({"suumo.jp"}, "/jj/chintai/ichiran/"),
+    "suumo": ({"suumo.jp"}, re.compile(r"^(/jj/chintai/ichiran/|/chintai/[a-z]+/[a-z]{2}_[a-z0-9_]+/$)")),
 }
 
 
@@ -34,12 +37,12 @@ class Search:
 def validate_url(source: str, url: str) -> None:
     if source not in ALLOWED:
         raise ValueError(f"unknown source: {source}")
-    hosts, prefix = ALLOWED[source]
+    hosts, path_pattern = ALLOWED[source]
     parts = urlsplit(url)
     if parts.scheme != "https" or parts.hostname not in hosts:
         raise ValueError(f"{source} URLs must be https on {sorted(hosts)}: {url}")
-    if not parts.path.startswith(prefix):
-        raise ValueError(f"{source} URLs must be under {prefix}: {url}")
+    if not path_pattern.match(parts.path):
+        raise ValueError(f"not a {source} search result page: {url}")
     # robots.txt has Disallow: /*?*sort=
     if any(k == "sort" for k, _ in parse_qsl(parts.query, keep_blank_values=True)):
         raise ValueError(f"sort= is disallowed by robots.txt, use po1= instead: {url}")
