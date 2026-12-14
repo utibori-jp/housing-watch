@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser, LexborNode as Node
 
-from ..costs import guarantor_fees, initial_total_yen, insurance_yen, other_monthly_yen, renewal_months
+from ..costs import guarantor_fees, initial_total_yen, insurance_yen, other_costs_yen, renewal_months
 from ..fetch import UnexpectedPage
 from ..normalize import nfkc, parse_floor, parse_floors_total, parse_yen
 
@@ -96,14 +96,14 @@ def parse_detail(html: str, url: str) -> dict:
     monthly_total = rent + admin if rent is not None else None
 
     other_initial = initial_total_yen(f.get("ほか初期費用"), rent)
-    other_monthly, other_ok = other_monthly_yen(f.get("ほか諸費用"))
+    other_monthly, other_once, other_ok = other_costs_yen(f.get("ほか諸費用"))
     g_initial, g_monthly, g_ok = guarantor_fees(f.get("保証会社"), monthly_total or 0)
     insurance = insurance_yen(f.get("損保"))
-    renewal = renewal_months(f.get("備考"))
+    renewal = renewal_months(f.get("備考")) or renewal_months(f.get("ほか諸費用"))
 
     effective = with_brokerage = None
     if rent is not None:
-        once = (key_money or 0) + (other_initial or 0) + (g_initial or 0) + (insurance or 0) + (renewal or 0) * rent
+        once = (key_money or 0) + (other_initial or 0) + (other_once or 0) + (g_initial or 0) + (insurance or 0) + (renewal or 0) * rent
         effective = round(monthly_total + (g_monthly or 0) + (other_monthly or 0) + once / MONTHS)
         with_brokerage = effective + round(rent * BROKERAGE_MONTHS / MONTHS)
 
@@ -132,6 +132,7 @@ def parse_detail(html: str, url: str) -> dict:
         "other_initial_yen": other_initial,
         "other_costs_raw": _blank(f.get("ほか諸費用")),
         "other_monthly_yen": other_monthly,
+        "other_one_time_yen": other_once,
         "insurance_raw": _blank(f.get("損保")),
         "insurance_yen": insurance,
         "renewal_months": renewal,

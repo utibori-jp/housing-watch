@@ -92,6 +92,7 @@ DETAIL_COLUMNS: list[tuple[str, str]] = [
     ("other_initial_yen", "INTEGER"),
     ("other_costs_raw", "VARCHAR"),
     ("other_monthly_yen", "INTEGER"),
+    ("other_one_time_yen", "INTEGER"),
     ("insurance_raw", "VARCHAR"),
     ("insurance_yen", "INTEGER"),
     ("renewal_months", "DOUBLE"),
