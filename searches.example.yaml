@@ -1,0 +1,9 @@
+# Paste the URL of a SUUMO search result page after narrowing it down in the
+# browser. Sort with po1=, never sort= (robots.txt forbids it).
+searches:
+  - id: example-1ldk
+    name: example 1LDK
+    source: suumo
+    url: "https://suumo.jp/jj/chintai/ichiran/FR301FC001/?ar=030&bs=040"
+    max_pages: 20
+    enabled: true
