@@ -122,3 +122,9 @@ def test_query_truncates(data):
     out = run_query(db, "select * from range(1000)", max_rows=10)
     assert len(out["rows"]) == 10 and out["truncated"] is True
     assert out["columns"] == ["range"]
+
+
+def test_init_catalog_creates_searches_dir(tmp_path):
+    # The MCP pod mounts searches/ by subPath; if kubelet had to create it, it would be root-owned.
+    init_catalog(tmp_path / "d")
+    assert (tmp_path / "d" / "searches").is_dir()

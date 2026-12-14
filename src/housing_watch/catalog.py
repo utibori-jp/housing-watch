@@ -157,6 +157,8 @@ def init_catalog(data_dir: Path) -> Path:
     data_dir = Path(data_dir).resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
     _ensure_empty_partition(data_dir)
+    # Made here, as the app user, before the MCP container mounts it by subPath.
+    (data_dir / "searches").mkdir(exist_ok=True)
     db = data_dir / "catalog.duckdb"
     tmp = db.with_name(db.name + ".tmp")
     tmp.unlink(missing_ok=True)
