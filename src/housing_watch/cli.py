@@ -19,7 +19,7 @@ import yaml
 from . import store
 from .catalog import init_catalog
 from .config import ConfigError, Search, load_searches, parse_searches
-from .fetch import BudgetExceeded, Fetcher, Forbidden, RobotsDisallowed, iter_pages
+from .fetch import BudgetExceeded, Fetcher, Forbidden, RobotsDisallowed, UnexpectedPage, iter_pages
 from .quality import QualityError, check_quality
 from .sources import suumo
 
@@ -27,7 +27,8 @@ JST = ZoneInfo("Asia/Tokyo")
 REQUEST_BUDGET = 300
 PARSERS: dict[str, Callable] = {"suumo": suumo.parse_page}
 # Fatal for the whole run: the site is telling us to stop, or we hit our own cap.
-STOP = (Forbidden, RobotsDisallowed)
+# A page that is not a result list may be a bot check, so it stops the run too.
+STOP = (Forbidden, RobotsDisallowed, UnexpectedPage)
 
 
 def now_jst() -> datetime:
@@ -141,7 +142,11 @@ def reparse(data_dir: Path, start: date, end: date) -> int:
             files = sorted(search_dir.glob("page-*.html.gz"))
             for f in files:
                 page_no = int(f.name[5:8])
-                parsed = parse(gzip.decompress(f.read_bytes()).decode("utf-8"), meta["pages"][str(page_no)])
+                try:
+                    parsed = parse(gzip.decompress(f.read_bytes()).decode("utf-8"), meta["pages"][str(page_no)])
+                except UnexpectedPage as e:
+                    print(f"{dt} {search_dir.name} {f.name}: {e}", file=sys.stderr)
+                    continue
                 _annotate(parsed.rows, dt, scraped_at, search_dir.name, meta["source"], page_no)
                 rows.extend(parsed.rows)
             try:

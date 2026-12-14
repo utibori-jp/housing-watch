@@ -33,6 +33,11 @@ class RobotsDisallowed(Exception):
     pass
 
 
+class UnexpectedPage(Exception):
+    """A 200 response that is not a search result list: a bot check, an error
+    page, maintenance. Treated like a 403: stop, do not retry, do not work around."""
+
+
 def _rule_regex(path: str) -> re.Pattern:
     """robots.txt path pattern: * is any run of characters, a trailing $ anchors."""
     anchored = path.endswith("$")

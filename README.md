@@ -13,6 +13,7 @@ Deployment manifests are in [homelab-services](https://github.com/utibori-jp/hom
 - One connection, 3 to 6 seconds between requests, at most 300 requests per run
 - robots.txt is checked before the first request to a host; `sort=` URLs are refused because robots.txt disallows them
 - 429 and 503 back off and retry up to three times; a 403 stops the run
+- a 200 response that is not a result list (a bot check, an error page) stops the run too. It is never worked around
 - Listing pages only. No detail pages.
 
 The data is for personal use and is not republished.

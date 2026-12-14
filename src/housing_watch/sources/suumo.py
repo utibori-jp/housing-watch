@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser, LexborNode as Node
 
+from ..fetch import UnexpectedPage
 from ..keys import building_key, room_key
 from ..normalize import (
     nfkc,
@@ -155,6 +156,10 @@ def _next_url(tree: HTMLParser, page_url: str) -> str | None:
 
 def parse_page(html: str, page_url: str) -> ParsedPage:
     tree = HTMLParser(html)
+    # Every result list has this container, a "no rooms match" page too.
+    if tree.css_first("#js-bukkenList") is None:
+        title = _text(tree.css_first("title")) or "(no title)"
+        raise UnexpectedPage(f"not a SUUMO result list: {title[:80]}")
     rows: list[dict] = []
     for item in tree.css("div.cassetteitem"):
         building = _building(item)

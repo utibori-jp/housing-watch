@@ -4,7 +4,7 @@ import pytest
 
 from housing_watch.keys import room_key
 from housing_watch.quality import REQUIRED
-from housing_watch.sources.suumo import parse_page
+from housing_watch.sources.suumo import UnexpectedPage, parse_page
 
 FIX = Path(__file__).parent / "fixtures"
 BASE = "https://suumo.jp/jj/chintai/ichiran/FR301FC001/?ar=030&bs=040"
@@ -104,3 +104,14 @@ def test_real_fixture_smoke(path):
     assert rows
     for col in REQUIRED:
         assert all(r[col] is not None for r in rows), col
+
+
+def test_zero_result_page_is_empty_not_an_error():
+    html = '<html><body><div id="js-bukkenList"></div><p>条件にあう物件がありません。</p></body></html>'
+    parsed = parse_page(html, BASE)
+    assert parsed.rows == [] and parsed.next_url is None
+
+
+def test_page_without_result_list_raises():
+    with pytest.raises(UnexpectedPage, match="認証中"):
+        parse_page("<html><head><title>認証中</title></head><body></body></html>", BASE)

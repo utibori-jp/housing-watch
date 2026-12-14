@@ -22,7 +22,7 @@ def default_handler(req: httpx.Request) -> httpx.Response:
     if req.url.path == "/robots.txt":
         return httpx.Response(200, text="User-agent: *\nDisallow: /mb/\n")
     if req.url.params.get("bs") == "041":
-        return httpx.Response(200, text="<html><body>maintenance</body></html>")
+        return httpx.Response(500)
     if req.url.params.get("page") == "2":
         return httpx.Response(200, text=page("suumo_list_last.html"))
     return httpx.Response(200, text=page("suumo_list.html"))
@@ -92,6 +92,21 @@ def test_forbidden_stops_run(env):
     got = dict(q(f"select search_id, status from '{runs.as_posix()}'"))
     assert got == {"test-a": "failed", "test-c": "failed"}
     assert "403" in q(f"select message from '{runs.as_posix()}' where search_id = 'test-a'")[0][0]
+
+
+def test_page_that_is_not_a_result_list_stops_run(env):
+    # A bot check or error page comes back as 200. It must not pass as "0 rooms"
+    # and must not be followed by more requests.
+    env["set"](("test-a", URL_A), ("test-c", URL_A + "&x=1"))
+    env["handler"]["fn"] = lambda r: (
+        httpx.Response(200, text="") if r.url.path == "/robots.txt"
+        else httpx.Response(200, text="<html><head><title>認証中</title></head><body></body></html>")
+    )
+    assert env["run"]() == 1
+    runs = env["data"] / "runs" / f"dt={DT}" / "run.parquet"
+    got = dict(q(f"select search_id, message from '{runs.as_posix()}'"))
+    assert got["test-a"].startswith("UnexpectedPage")
+    assert got["test-c"].startswith("skipped")
 
 
 def test_budget_marks_partial(env, monkeypatch):
