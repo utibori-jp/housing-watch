@@ -186,3 +186,15 @@ def test_catalog_binds_before_any_details(tmp_path):
     db = init_catalog(tmp_path / "empty")
     assert rows(db, "select count(*) from details") == [[0]]
     assert rows(db, "select count(*) from latest") == [[0]]
+
+
+def test_new_columns_bind_before_any_file_has_them(tmp_path):
+    # An upgrade adds a column; the empty file from the old version and the
+    # data from before the upgrade both lack it. The views must still bind.
+    from housing_watch.store import DETAIL_COLUMNS, _write_parquet
+    data = tmp_path / "data"
+    old = [c for c in DETAIL_COLUMNS if c[0] != "other_one_time_yen"]
+    _write_parquet(data / "details" / "dt=1970-01-01" / "_empty.parquet", old, [])
+    _write_parquet(data / "details" / f"dt={D1}" / "run-1.parquet", old, [{"listing_id": "a1", "fetched_date": D1}])
+    db = init_catalog(data)
+    assert rows(db, "select listing_id, other_one_time_yen from details") == [["a1", None]]

@@ -98,9 +98,9 @@ def _ensure_empty_partition(data_dir: Path) -> None:
         ("runs", RUN_COLUMNS, "_empty.parquet"),
         ("details", DETAIL_COLUMNS, "_empty.parquet"),
     ):
-        p = data_dir / kind / EMPTY_PARTITION / name
-        if not p.exists():
-            _write_parquet(p, columns, [])
+        # Rewritten every time, so it carries the columns of this version even
+        # when every file written before an upgrade lacks the new ones.
+        _write_parquet(data_dir / kind / EMPTY_PARTITION / name, columns, [])
 
 
 def _view_sql(data_dir: Path) -> list[str]:
