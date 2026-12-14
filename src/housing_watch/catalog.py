@@ -26,8 +26,8 @@ VIEW_COMMENTS = {
     "snapshots": "日次スナップショット。1行 = ある日にある検索結果に載っていた1掲載。同じ部屋でも仲介会社ごとに別の listing_id で別の行になる。金額はすべて円の整数、面積は㎡。",
     "room_daily": "部屋 (room_key) × 日の集計。その日の掲載のうち最安のもの。latest / room_history / events の材料。",
     "latest": "最新の取得日に掲載されている部屋。room_key で名寄せし、複数の掲載があれば total_monthly_yen が最安の掲載を代表にする。listing_count は名寄せした掲載の数。最新日に失敗した検索の部屋はここに出ないので、runs も見ること。",
-    "room_history": "部屋ごとの掲載履歴。first_seen は初めて見た日、last_seen は最後に見た日。gone_date は last_seen の次の取得日で、まだ掲載中なら NULL。gone は「この検索結果から消えた」という意味で、成約とは限らない (max_pages での打ち切り、条件外への賃料変更、その日の取得失敗でも起きる)。",
-    "events": "日次の差分。event_type は new (初めて見た。最初の取得日の分は出さない) / gone (検索結果から消えた。成約とは限らない) / price_down / price_up (total_monthly_yen が前回の取得日から変わった)。",
+    "room_history": "部屋ごとの掲載履歴。first_seen は初めて見た日、last_seen は最後に見た日。gone_date は、その部屋が載っていた検索が last_seen の後に初めて動いた日で、まだ掲載中なら NULL。検索が失敗した日や止めた検索は数えない。gone は「この検索結果から消えた」という意味で、成約とは限らない (max_pages での打ち切り、条件外への賃料変更、その日の取得失敗でも起きる)。",
+    "events": "日次の差分。event_type は new (初めて見た。その検索が最初に動いた日の分は出さない) / gone (検索結果から消えた。成約とは限らない) / price_down / price_up (total_monthly_yen が前回の取得日から変わった)。",
     "runs": "実行ログ。1行 = 1回の実行の1検索。status は ok / partial (リクエスト上限で途中まで) / failed。件数の急減はここで見る。",
 }
 
@@ -60,6 +60,7 @@ COLUMN_COMMENTS = {
     "room_history": {
         "days_listed": "first_seen から last_seen までの日数 (両端を含む)",
         "price_history": "取得日ごとの最安 total_monthly_yen の推移",
+        "tracked_since": "この部屋が載る検索が初めて動いた日。first_seen がこれより後なら新着",
     },
 }
 
@@ -105,8 +106,16 @@ def _view_sql(data_dir: Path) -> list[str]:
                        count(*) OVER (PARTITION BY room_key) AS listing_count
                 FROM cur
             ) WHERE rn = 1""",
+        # A room is judged only against the days its own searches ran. Otherwise
+        # adding a search would mark everything on it new, and a search that
+        # failed or was disabled would mark everything on it gone.
         """CREATE OR REPLACE VIEW room_history AS
-            WITH days AS (SELECT DISTINCT snapshot_date AS d FROM snapshots),
+            WITH search_days AS (SELECT DISTINCT search_id, snapshot_date AS d FROM snapshots),
+            room_searches AS (SELECT DISTINCT room_key, search_id FROM snapshots),
+            room_days AS (
+                SELECT DISTINCT rs.room_key, sd.d
+                FROM room_searches rs JOIN search_days sd USING (search_id)
+            ),
             h AS (
                 SELECT room_key,
                        any_value(building_name) AS building_name,
@@ -116,15 +125,20 @@ def _view_sql(data_dir: Path) -> list[str]:
                        list(struct_pack(snapshot_date, total_monthly_yen) ORDER BY snapshot_date) AS price_history,
                        arg_max(url, snapshot_date) AS url
                 FROM room_daily GROUP BY room_key
+            ),
+            bounds AS (
+                SELECT h.room_key,
+                       min(rd.d) AS tracked_since,
+                       min(rd.d) FILTER (WHERE rd.d > h.last_seen) AS gone_date
+                FROM h JOIN room_days rd USING (room_key)
+                GROUP BY h.room_key
             )
-            SELECT h.room_key, h.building_name, h.layout, h.first_seen, h.last_seen,
-                   (SELECT min(d) FROM days WHERE d > h.last_seen) AS gone_date,
+            SELECT h.room_key, h.building_name, h.layout, h.first_seen, h.last_seen, b.gone_date,
                    (h.last_seen - h.first_seen) + 1 AS days_listed,
-                   h.price_history, h.url
-            FROM h""",
+                   h.price_history, h.url, b.tracked_since
+            FROM h JOIN bounds b USING (room_key)""",
         """CREATE OR REPLACE VIEW events AS
-            WITH first_day AS (SELECT min(snapshot_date) AS d FROM snapshots),
-            changes AS (
+            WITH changes AS (
                 SELECT snapshot_date, room_key, url,
                        lag(total_monthly_yen) OVER w AS old_total,
                        total_monthly_yen AS new_total,
@@ -137,7 +151,7 @@ def _view_sql(data_dir: Path) -> list[str]:
             SELECT first_seen AS event_date, 'new' AS event_type, room_key, building_name, layout,
                    NULL::INTEGER AS old_total_monthly_yen,
                    (price_history[1]).total_monthly_yen AS new_total_monthly_yen, url
-            FROM room_history WHERE first_seen > (SELECT d FROM first_day)
+            FROM room_history WHERE first_seen > tracked_since
             UNION ALL
             SELECT gone_date, 'gone', room_key, building_name, layout,
                    price_history[-1].total_monthly_yen, NULL::INTEGER, url

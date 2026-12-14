@@ -128,3 +128,32 @@ def test_init_catalog_creates_searches_dir(tmp_path):
     # The MCP pod mounts searches/ by subPath; if kubelet had to create it, it would be root-owned.
     init_catalog(tmp_path / "d")
     assert (tmp_path / "d" / "searches").is_dir()
+
+
+def snap_as(data, dt, search_id, *rows):
+    write_snapshot(data, dt, search_id, [dict(r, snapshot_date=dt, search_id=search_id) for r in rows])
+
+
+def test_events_are_judged_per_search(tmp_path):
+    d = tmp_path / "data"
+    # day 1: only search a runs
+    snap_as(d, D1, "a", r("a1", "A", 100000))
+    # day 2: search b is added; search a fails (writes nothing)
+    snap_as(d, D2, "b", r("b1", "B", 90000))
+    # day 3: both run; a still has A, b still has B
+    snap_as(d, D3, "a", r("a1", "A", 100000))
+    snap_as(d, D3, "b", r("b1", "B", 90000))
+    db = init_catalog(d)
+    # B is not "new": day 2 is the first day search b ran at all.
+    # A is not "gone" on day 2: search a did not run that day.
+    assert rows(db, "select event_type, room_key from events") == []
+    assert rows(db, "select room_key, gone_date from room_history order by room_key") == [["A", None], ["B", None]]
+
+
+def test_disabled_search_does_not_produce_gone(tmp_path):
+    d = tmp_path / "data"
+    snap_as(d, D1, "a", r("a1", "A", 100000))
+    snap_as(d, D1, "b", r("b1", "B", 90000))
+    snap_as(d, D2, "b", r("b1", "B", 90000))  # a was disabled
+    db = init_catalog(d)
+    assert rows(db, "select event_type from events where room_key = 'A'") == []
