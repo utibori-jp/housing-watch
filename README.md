@@ -24,9 +24,12 @@ The data is for personal use and is not republished.
 housing-watch scrape                        # every enabled search, today's date in JST
 housing-watch scrape --dry-run --search ID  # one page, printed as JSON, nothing written
 housing-watch reparse --from 2026-12-01 --to 2026-12-14
+housing-watch trades --cities 14106,13111    # past sale prices from 不動産情報ライブラリ
 housing-watch init-catalog                  # catalog.duckdb, views only
 housing-watch serve-mcp                     # streamable HTTP on :8000/mcp
 ```
+
+`trades` needs an API key from MLIT's 不動産情報ライブラリ in `HOUSING_REINFOLIB_KEY` and does nothing without one. It fetches every quarter of the last `--years` (5) years for each city, skips quarters already on disk except the latest four, and waits 2 seconds between requests. The API returns districts, not stations; the `district_stations` view maps them to stations through the addresses of listings seen on SUUMO, so a district no listing has come from has no station.
 
 Paths default to `/data` and `/data/searches/searches.yaml`; override with `--data-dir`, `--searches`, or `HOUSING_DATA_DIR` / `HOUSING_SEARCHES`.
 
@@ -48,6 +51,9 @@ uv run pytest
   raw/dt=YYYY-MM-DD/<search>/page-NNN.html.gz   kept 90 days, for reparse
   snapshots/dt=YYYY-MM-DD/<search>.parquet
   runs/dt=YYYY-MM-DD/run.parquet
+  runs/dt=YYYY-MM-DD/trades.parquet
+  details/dt=YYYY-MM-DD/run-<id>.parquet
+  trades/<city code>/<year>q<quarter>.parquet
   catalog.duckdb            views and comments, no data
 ```
 

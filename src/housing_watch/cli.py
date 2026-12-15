@@ -249,6 +249,15 @@ def _parser() -> argparse.ArgumentParser:
     rp.add_argument("--to", dest="end", type=date.fromisoformat, required=True)
     rp.add_argument("--data-dir", type=Path, default=Path(env_data))
 
+    tr = sub.add_parser("trades", help="sync past sale prices from 不動産情報ライブラリ (needs HOUSING_REINFOLIB_KEY)")
+    tr.add_argument("--data-dir", type=Path, default=Path(env_data))
+    tr.add_argument(
+        "--cities",
+        default=os.environ.get("HOUSING_TRADE_CITIES", ""),
+        help="comma-separated 5-digit city codes, e.g. 14106,13111",
+    )
+    tr.add_argument("--years", type=int, default=int(os.environ.get("HOUSING_TRADE_YEARS", "5")))
+
     ic = sub.add_parser("init-catalog", help="(re)create catalog.duckdb; views only, safe to rerun")
     ic.add_argument("--data-dir", type=Path, default=Path(env_data))
 
@@ -276,6 +285,19 @@ def main(argv: list[str] | None = None) -> int:
         return scrape(searches, args.data_dir, args.date or now_jst().date(), fetcher)
     if args.cmd == "reparse":
         return reparse(args.data_dir, args.start, args.end)
+    if args.cmd == "trades":
+        key = os.environ.get("HOUSING_REINFOLIB_KEY", "").strip()
+        if not key:
+            print("trades: HOUSING_REINFOLIB_KEY is not set, skipping")
+            return 0
+        cities = [c.strip() for c in args.cities.split(",") if c.strip()]
+        if not cities:
+            print("trades: no cities (--cities or HOUSING_TRADE_CITIES)", file=sys.stderr)
+            return 2
+        from .trades import sync_trades
+
+        with httpx.Client() as client:
+            return sync_trades(args.data_dir, client, key, cities, now_jst().date(), years=args.years)
     if args.cmd == "init-catalog":
         print(init_catalog(args.data_dir))
         return 0

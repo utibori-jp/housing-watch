@@ -25,6 +25,8 @@ INSTRUCTIONS = """\
 Rental listings collected once a day from saved searches.
 Call describe first: every view and column has a comment saying what it means.
 Start from `latest` for what is listed now, `events` for what changed, `room_history` for how long a room has been up.
+For how much stock a station has beyond what is listed today, `station_supply` and `trade_districts`
+(past condo sales from MLIT, refreshed monthly; sale prices, not rents).
 To watch a new search, get a search result URL from the user (they narrow it down on the site themselves),
 check it with preview_search, then save it with add_search. The daily job picks it up the next morning.
 """

@@ -65,6 +65,35 @@ RUN_COLUMNS: list[tuple[str, str]] = [
 ]
 
 
+# One row per sale from 不動産情報ライブラリ. Files are trades/<city>/<year>q<q>.parquet,
+# replaced whole when the quarter is fetched again.
+TRADE_COLUMNS: list[tuple[str, str]] = [
+    ("fetched_at", "TIMESTAMP"),
+    ("period_year", "INTEGER"),
+    ("period_quarter", "INTEGER"),
+    ("price_category", "VARCHAR"),
+    ("price_kind", "VARCHAR"),
+    ("type", "VARCHAR"),
+    ("municipality_code", "VARCHAR"),
+    ("prefecture", "VARCHAR"),
+    ("municipality", "VARCHAR"),
+    ("district_name", "VARCHAR"),
+    ("district_code", "VARCHAR"),
+    ("trade_price_yen", "BIGINT"),
+    ("floor_plan", "VARCHAR"),
+    ("area_sqm", "DOUBLE"),
+    ("area_raw", "VARCHAR"),
+    ("price_per_sqm_yen", "INTEGER"),
+    ("building_year", "INTEGER"),
+    ("building_year_raw", "VARCHAR"),
+    ("structure", "VARCHAR"),
+    ("purpose", "VARCHAR"),
+    ("renovation", "VARCHAR"),
+    ("city_planning", "VARCHAR"),
+    ("remarks", "VARCHAR"),
+    ("period_raw", "VARCHAR"),
+]
+
 DETAIL_COLUMNS: list[tuple[str, str]] = [
     ("fetched_date", "DATE"),
     ("fetched_at", "TIMESTAMP"),
@@ -223,3 +252,11 @@ def dedupe_listings(rows: list[dict]) -> list[dict]:
             seen.add(lid)
         out.append(r)
     return out
+
+
+def trades_path(data_dir: Path, city: str, year: int, quarter: int) -> Path:
+    return Path(data_dir) / "trades" / city / f"{year}q{quarter}.parquet"
+
+
+def write_trades(data_dir: Path, city: str, year: int, quarter: int, rows: list[dict]) -> Path:
+    return _write_parquet(trades_path(data_dir, city, year, quarter), TRADE_COLUMNS, rows)

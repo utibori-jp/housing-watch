@@ -207,3 +207,78 @@ def test_latest_lists_every_search_a_room_is_on(data):
     db = init_catalog(data)
     got = rows(db, "select room_key, search_ids, listing_count from latest order by room_key")
     assert got == [["A", ["test-a", "test-b"], 3], ["C", ["test-a"], 1]]
+
+
+def _place(listing_id, room, total, district, stations, **kw):
+    return r(listing_id, room, total, address=f"架空県架空市北区{district}", prefecture="架空県", city="架空市北区",
+             stations=[{"line": "架空線", "station": s, "walk_min": w} for s, w in stations], **kw)
+
+
+def _trade(kind, district, plan, area, price, year=2026, quarter=1, type_="中古マンション等"):
+    return {"period_year": year, "period_quarter": quarter, "price_kind": kind, "type": type_,
+            "municipality": "架空市北区", "district_name": district, "floor_plan": plan,
+            "area_sqm": area, "trade_price_yen": price, "price_per_sqm_yen": round(price / area)}
+
+
+@pytest.fixture
+def market(tmp_path):
+    from housing_watch.store import write_trades
+    d = tmp_path / "data"
+    write_snapshot(d, D1, "test-a", [dict(x, snapshot_date=D1) for x in [
+        _place("m1", "M1", 150000, "みどり町3", [("北駅", 5), ("南駅", 14)]),
+        _place("m2", "M2", 160000, "みどり町1", [("北駅", 8)]),
+        _place("a1", "A1", 140000, "あおば台2丁目", [("南駅", 9)]),
+        _place("x1", "X1", 130000, "とおい町4", [("北駅", 25)]),
+    ]])
+    write_trades(d, "99101", 2026, 1, [
+        _trade("trade", "みどり町", "2LDK", 60, 40000000),
+        _trade("trade", "みどり町", "3LDK", 70, 50000000),
+        _trade("trade", "みどり町", "1K", 25, 20000000),
+        _trade("contract", "みどり町", "2LDK", 55, 42000000),
+        _trade("trade", "あおば台", "2LDK", 50, 30000000),
+        _trade("trade", "あおば台", None, 120, 60000000, type_="宅地(土地と建物)"),
+    ])
+    write_trades(d, "99101", 2024, 1, [_trade("trade", "あおば台", "2LDK", 50, 28000000, year=2024)])
+    return d
+
+
+def test_district_stations_from_listing_addresses(market):
+    db = init_catalog(market)
+    got = rows(db, "select district_name, station, rooms_seen from district_stations order by 1, 2")
+    # chome numbers and 丁目 are cut off; walks over 15 minutes are not a station of that district
+    assert got == [["あおば台", "南駅", 1], ["みどり町", "北駅", 2], ["みどり町", "南駅", 1]]
+
+
+def test_trade_districts_counts_family_condos(market):
+    db = init_catalog(market)
+    got = rows(db, """select district_name, condo_trades, family_trades, family_contracts, family_median_price_yen, stations
+                      from trade_districts order by 1""")
+    assert got == [
+        ["あおば台", 2, 2, 0, 29000000.0, ["南駅"]],
+        ["みどり町", 3, 2, 1, 42000000.0, ["北駅", "南駅"]],
+    ]
+
+
+def test_station_supply_joins_trades_and_listings(market):
+    db = init_catalog(market)
+    got = rows(db, """select station, family_trades, family_trades_last_4q, rooms_listed_now, rooms_seen
+                      from station_supply order by station""")
+    # 南駅 covers both districts; the 2024 sale is outside the last four quarters
+    assert got == [["北駅", 2, 2, 2, 2], ["南駅", 4, 3, 1, 1]]
+
+
+def test_trade_views_bind_with_no_trades(data):
+    db = init_catalog(data)
+    assert rows(db, "select count(*) from trades") == [[0]]
+    assert rows(db, "select count(*) from trade_districts") == [[0]]
+
+
+def test_small_ke_in_listing_addresses_matches_trades(tmp_path):
+    from housing_watch.store import write_trades
+    d = tmp_path / "data"
+    write_snapshot(d, D1, "test-a", [dict(
+        r("h1", "H1", 150000, address="架空県架空市保土ヶ谷区月ヶ丘2", prefecture="架空県", city="架空市保土ヶ谷区",
+          stations=[{"line": "架空線", "station": "北駅", "walk_min": 5}]), snapshot_date=D1)])
+    write_trades(d, "99106", 2026, 1, [dict(_trade("trade", "月ケ丘", "2LDK", 60, 40000000), municipality="架空市保土ケ谷区")])
+    db = init_catalog(d)
+    assert rows(db, "select station, family_trades from station_supply") == [["北駅", 1]]

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import duckdb
 
-from .store import DETAIL_COLUMNS, RUN_COLUMNS, SNAPSHOT_COLUMNS, _write_parquet
+from .store import DETAIL_COLUMNS, RUN_COLUMNS, SNAPSHOT_COLUMNS, TRADE_COLUMNS, _write_parquet
 
 ALLOWED_STATEMENTS = {"SELECT", "EXPLAIN"}
 # An all-NULL row-free file per dataset, so the views bind before the first run.
@@ -29,6 +29,10 @@ VIEW_COMMENTS = {
     "room_history": "部屋ごとの掲載履歴。first_seen は初めて見た日、last_seen は最後に見た日。gone_date は、その部屋が載っていた検索が last_seen の後に初めて動いた日で、まだ掲載中なら NULL。検索が失敗した日や止めた検索は数えない。gone は「この検索結果から消えた」という意味で、成約とは限らない (max_pages での打ち切り、条件外への賃料変更、その日の取得失敗でも起きる)。",
     "events": "日次の差分。event_type は new (初めて見た。その検索が最初に動いた日の分は出さない) / gone (検索結果から消えた。成約とは限らない) / price_down / price_up (total_monthly_yen が前回の取得日から変わった)。",
     "details": "詳細ページから読んだ掲載ごとの情報。1行 = 1掲載 (同じ掲載を何度取っても最新の1行)。詳細は掲載ごとに一度だけ取る。latest にも同じ列が付いている。",
+    "trades": "不動産情報ライブラリ (国土交通省) の不動産取引価格。1行 = 1件の売買。賃料ではなく売買価格。price_kind は trade (取引価格: 登記と買主アンケートから) / contract (成約価格: レインズの成約、2021年から)。同じ売買が両方に載ることがあるので、件数は種類ごとに数える。個別の取引が特定されないよう地区 (町名) 単位で、価格は上から2桁に丸められている。賃貸専用の建物は部屋単位で売買されないので出てこない。月1回の取得。",
+    "district_stations": "地区 (町名) と駅の対応。SUUMO で見た部屋の住所と最寄り駅 (徒歩15分以内) から作る。部屋を見たことのない地区は出てこない。rooms_seen はその地区・駅で見た部屋の数。",
+    "trade_districts": "地区ごとの分譲マンション (中古マンション等) の売買の集計。family は 45㎡以上かつ 2部屋以上の間取り。ファミリー向けの分譲が多い地区ほど分譲賃貸が出やすい、という目安に使う。stations は district_stations から、見た部屋の多い順。",
+    "station_supply": "駅ごとのまとめ。売買の件数は、その駅が district_stations に出る地区の合計 (地区は複数の駅にまたがるので、駅をまたいで足すと二重に数える)。family_trades_last_4q は取得済みデータの最新4四半期。rooms_listed_now は latest のうち徒歩10分以内、rooms_seen はこれまでの snapshots 全体で徒歩10分以内に見た部屋の数。",
     "runs": "実行ログ。1行 = 1回の実行の1検索。status は ok / partial (リクエスト上限で途中まで) / failed。件数の急減はここで見る。search_id が _details の行は詳細ページの取得で、message に翌日に回った件数が出る。",
 }
 
@@ -82,6 +86,14 @@ COLUMN_COMMENTS = {
         "best_effective_listing_id": "best_effective_monthly_yen の掲載ID",
         "details_fetched_date": "詳細ページを取った日。NULL はまだ取っていない",
     },
+    "trade_districts": {
+        "condo_trades": "中古マンション等の取引価格の件数 (全期間、全サイズ)",
+        "family_trades": "そのうち 45㎡以上・2部屋以上の件数",
+        "family_contracts": "成約価格 (レインズ) のうち 45㎡以上・2部屋以上の件数。取引価格と同じ売買を含みうる",
+        "family_median_price_yen": "45㎡以上・2部屋以上の売買価格の中央値 (円、両方の種類)",
+        "family_median_price_per_sqm_yen": "同じく㎡単価の中央値 (円/㎡)",
+        "family_median_building_year": "同じく建築年の中央値",
+    },
     "room_history": {
         "days_listed": "first_seen から last_seen までの日数 (両端を含む)",
         "price_history": "取得日ごとの最安 total_monthly_yen の推移",
@@ -99,6 +111,7 @@ def _ensure_empty_partition(data_dir: Path) -> None:
         ("snapshots", SNAPSHOT_COLUMNS, "_empty.parquet"),
         ("runs", RUN_COLUMNS, "_empty.parquet"),
         ("details", DETAIL_COLUMNS, "_empty.parquet"),
+        ("trades", TRADE_COLUMNS, "_empty.parquet"),
     ):
         # Rewritten every time, so it carries the columns of this version even
         # when every file written before an upgrade lacks the new ones.
@@ -109,6 +122,7 @@ def _view_sql(data_dir: Path) -> list[str]:
     snaps = _q((data_dir / "snapshots").as_posix() + "/**/*.parquet")
     runs = _q((data_dir / "runs").as_posix() + "/**/*.parquet")
     details = _q((data_dir / "details").as_posix() + "/**/*.parquet")
+    trades = _q((data_dir / "trades").as_posix() + "/**/*.parquet")
     return [
         f"""CREATE OR REPLACE VIEW snapshots AS
             SELECT * EXCLUDE (dt) FROM read_parquet('{snaps}', hive_partitioning = true, union_by_name = true)""",
@@ -217,6 +231,84 @@ def _view_sql(data_dir: Path) -> list[str]:
             FROM changes c JOIN room_history h USING (room_key)
             WHERE c.prev_date IS NOT NULL AND c.new_total IS DISTINCT FROM c.old_total
               AND c.old_total IS NOT NULL AND c.new_total IS NOT NULL""",
+        f"""CREATE OR REPLACE VIEW trades AS
+            SELECT * REPLACE (translate(municipality, 'ヶヵ', 'ケカ') AS municipality,
+                              translate(district_name, 'ヶヵ', 'ケカ') AS district_name)
+            FROM read_parquet('{trades}', hive_partitioning = false, union_by_name = true)
+            WHERE period_year IS NOT NULL""",
+        # The district part of a listing's address: what follows the city, up to
+        # the first digit or the kanji 丁目. 不動産情報ライブラリ names districts the same way,
+        # except that SUUMO writes 保土ヶ谷 with a small ヶ and MLIT with ケ; both
+        # sides are folded to the large one.
+        """CREATE OR REPLACE VIEW district_stations AS
+            WITH rooms AS (
+                SELECT DISTINCT room_key, translate(city, 'ヶヵ', 'ケカ') AS municipality, stations,
+                       translate(regexp_replace(
+                           regexp_replace(substr(address, length(prefecture) + length(city) + 1), '[0-9０-９].*$', ''),
+                           '[一二三四五六七八九十]+丁目.*$', ''), 'ヶヵ', 'ケカ') AS district_name
+                FROM snapshots
+                WHERE starts_with(address, prefecture || city)
+            )
+            SELECT municipality, district_name, st.station,
+                   count(DISTINCT room_key) AS rooms_seen,
+                   min(st.walk_min) AS min_walk_min
+            FROM rooms, unnest(stations) AS t(st)
+            WHERE district_name <> '' AND st.walk_min <= 15
+            GROUP BY ALL""",
+        """CREATE OR REPLACE VIEW trade_districts AS
+            WITH c AS (
+                SELECT *, area_sqm >= 45 AND regexp_matches(coalesce(floor_plan, ''), '^[2-9]') AS family
+                FROM trades WHERE type = '中古マンション等'
+            ),
+            ds AS (
+                SELECT municipality, district_name, list(station ORDER BY rooms_seen DESC, station) AS stations
+                FROM district_stations GROUP BY ALL
+            )
+            SELECT c.municipality, c.district_name,
+                   count(*) FILTER (WHERE price_kind = 'trade') AS condo_trades,
+                   count(*) FILTER (WHERE price_kind = 'trade' AND family) AS family_trades,
+                   count(*) FILTER (WHERE price_kind = 'contract' AND family) AS family_contracts,
+                   median(trade_price_yen) FILTER (WHERE family) AS family_median_price_yen,
+                   median(price_per_sqm_yen) FILTER (WHERE family) AS family_median_price_per_sqm_yen,
+                   median(building_year) FILTER (WHERE family) AS family_median_building_year,
+                   min(period_year) AS from_year, max(period_year) AS to_year,
+                   any_value(ds.stations) AS stations
+            FROM c LEFT JOIN ds USING (municipality, district_name)
+            GROUP BY c.municipality, c.district_name""",
+        """CREATE OR REPLACE VIEW station_supply AS
+            WITH ds AS (SELECT DISTINCT municipality, district_name, station FROM district_stations),
+            c AS (
+                SELECT ds.station, t.*,
+                       t.area_sqm >= 45 AND regexp_matches(coalesce(t.floor_plan, ''), '^[2-9]') AS family,
+                       t.period_year * 4 + t.period_quarter
+                           > (SELECT max(period_year * 4 + period_quarter) FROM trades) - 4 AS recent
+                FROM trades t JOIN ds USING (municipality, district_name)
+                WHERE t.type = '中古マンション等'
+            ),
+            sales AS (
+                SELECT station,
+                       count(DISTINCT district_name) AS districts,
+                       count(*) FILTER (WHERE price_kind = 'trade' AND family) AS family_trades,
+                       count(*) FILTER (WHERE price_kind = 'trade' AND family AND recent) AS family_trades_last_4q,
+                       count(*) FILTER (WHERE price_kind = 'contract' AND family) AS family_contracts,
+                       median(trade_price_yen) FILTER (WHERE family) AS family_median_price_yen,
+                       median(price_per_sqm_yen) FILTER (WHERE family) AS family_median_price_per_sqm_yen
+                FROM c GROUP BY station
+            ),
+            now AS (
+                SELECT st.station, count(DISTINCT room_key) AS rooms_listed_now,
+                       median(effective_monthly_yen) AS median_effective_monthly_yen
+                FROM latest, unnest(stations) AS t(st) WHERE st.walk_min <= 10 GROUP BY 1
+            ),
+            seen AS (
+                SELECT st.station, count(DISTINCT room_key) AS rooms_seen
+                FROM snapshots, unnest(stations) AS t(st) WHERE st.walk_min <= 10 GROUP BY 1
+            ),
+            names AS (SELECT station FROM sales UNION SELECT station FROM now UNION SELECT station FROM seen)
+            SELECT names.station, sales.* EXCLUDE (station),
+                   coalesce(now.rooms_listed_now, 0) AS rooms_listed_now, now.median_effective_monthly_yen,
+                   coalesce(seen.rooms_seen, 0) AS rooms_seen
+            FROM names LEFT JOIN sales USING (station) LEFT JOIN now USING (station) LEFT JOIN seen USING (station)""",
     ]
 
 
@@ -253,7 +345,7 @@ def _connect(db_path: Path) -> duckdb.DuckDBPyConnection:
     # Only the parquet the views read, nothing else on the pod's disk. The
     # order matters: allowed_directories cannot change once external access
     # is off, and nothing can change once the configuration is locked.
-    dirs = [(data_dir / kind).as_posix() + "/" for kind in ("snapshots", "runs", "details")]
+    dirs = [(data_dir / kind).as_posix() + "/" for kind in ("snapshots", "runs", "details", "trades")]
     con.execute("SET allowed_directories = ?", [dirs])
     con.execute("SET enable_external_access = false")
     con.execute("SET lock_configuration = true")
